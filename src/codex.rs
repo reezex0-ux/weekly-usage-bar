@@ -302,13 +302,14 @@ fn discover_desktop_cli() -> Result<PathBuf> {
 
 fn cache_desktop_cli(source: &Path, package_name: &str) -> Result<Option<PathBuf>> {
     let local_app_data = env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unavailable")?;
-    let directory = PathBuf::from(local_app_data)
+    let root = PathBuf::from(local_app_data)
         .join("WeeklyUsageBar")
-        .join("desktop-cli")
-        .join(package_name);
+        .join("desktop-cli");
+    let directory = root.join(package_name);
     let destination = directory.join("codex.exe");
     let source_len = fs::metadata(source)?.len();
     if fs::metadata(&destination).is_ok_and(|metadata| metadata.len() == source_len) {
+        prune_other_desktop_clis(&root, package_name);
         return Ok(Some(destination));
     }
 
@@ -320,7 +321,24 @@ fn cache_desktop_cli(source: &Path, package_name: &str) -> Result<Option<PathBuf
         let _ = fs::remove_file(&destination);
         fs::rename(&temporary, &destination)?;
     }
+    prune_other_desktop_clis(&root, package_name);
     Ok(Some(destination))
+}
+
+/// Removes copies cached for older Codex packages. Best effort: a copy that is
+/// still running stays locked and is retried on the next launch.
+fn prune_other_desktop_clis(root: &Path, keep: &str) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let is_codex_copy = name.to_string_lossy().starts_with("OpenAI.Codex");
+        if name == keep || !is_codex_copy || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(entry.path());
+    }
 }
 
 #[cfg(test)]
@@ -385,5 +403,24 @@ mod tests {
         let args = app_server_args();
         assert_eq!(args, ["-s", "read-only", "-a", "never", "app-server"]);
         assert!(!args.contains(&"untrusted"));
+    }
+
+    #[test]
+    fn prunes_only_other_codex_copies() {
+        let root = env::temp_dir().join(format!("wub-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for name in ["OpenAI.Codex_1_x64", "OpenAI.Codex_2_x64", "unrelated"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("codex.exe"), b"x").unwrap();
+        }
+        fs::write(root.join("OpenAI.Codex_note.txt"), b"x").unwrap();
+
+        prune_other_desktop_clis(&root, "OpenAI.Codex_2_x64");
+
+        assert!(!root.join("OpenAI.Codex_1_x64").exists());
+        assert!(root.join("OpenAI.Codex_2_x64").join("codex.exe").is_file());
+        assert!(root.join("unrelated").is_dir());
+        assert!(root.join("OpenAI.Codex_note.txt").is_file());
+        fs::remove_dir_all(&root).unwrap();
     }
 }
